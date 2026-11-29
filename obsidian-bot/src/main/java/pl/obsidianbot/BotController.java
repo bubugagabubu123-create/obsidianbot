@@ -6,6 +6,7 @@ import net.minecraft.block.Blocks;
 import net.minecraft.block.ChestBlock;
 import net.minecraft.block.NetherPortalBlock;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.GameMenuScreen;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
 import net.minecraft.client.network.ClientPlayerEntity;
@@ -28,16 +29,15 @@ import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.function.Predicate;
 
-/**
- * Maszyna stanow bota:
- * portal (overworld) -> nether -> wykopanie ramy portalu -> zebranie obsydianu
- * -> /home -> klik w obsydian w menu -> stoj 5s -> skrzynka -> od nowa.
- */
 public final class BotController {
 
     public enum State {
@@ -51,27 +51,35 @@ public final class BotController {
         return INSTANCE;
     }
 
-    // ---- ustawienia (edytowane z GUI) ----
     public String homeCommand = "home";
     public BlockPos chestPos = null;
 
-    // ---- statystyki ----
     public State state = State.IDLE;
     public String status = "Zatrzymany";
     public int cycles = 0;
     public int deposited = 0;
 
-    // ---- stan wewnetrzny ----
+    private final Random rnd = new Random();
     private int timer = 0;
     private BlockPos portalTarget = null;
     private Vec3d stepOutTarget = null;
     private final Set<BlockPos> mineQueue = new LinkedHashSet<>();
+    private final Map<BlockPos, Integer> attempts = new HashMap<>();
+    private final Set<Integer> ignoredItems = new HashSet<>();
     private BlockPos currentMine = null;
+    private int currentItemId = -1;
     private int mineTimer = 0;
     private Vec3d homeStartPos = null;
     private World homeStartWorld = null;
     private Vec3d lastPos = null;
     private int stuck = 0;
+    private int unstickTicks = 0;
+    private int unstickDir = 1;
+    private double bestDist = Double.MAX_VALUE;
+    private int progressTimer = 0;
+    private boolean gaveUp = false;
+    private int homeFails = 0;
+    private int chestTries = 0;
     private BlockPos chestTarget = null;
     private int lastDepositSlot = -1;
     private int sameSlotClicks = 0;
@@ -84,8 +92,6 @@ public final class BotController {
         return state != State.IDLE;
     }
 
-    // ================= sterowanie =================
-
     public void start() {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (mc.player == null || mc.world == null) {
@@ -94,7 +100,15 @@ public final class BotController {
         cycles = 0;
         deposited = 0;
         portalTarget = null;
+        chestTarget = null;
+        currentMine = null;
         mineQueue.clear();
+        attempts.clear();
+        ignoredItems.clear();
+        homeFails = 0;
+        chestTries = 0;
+        gaveUp = false;
+        mc.options.pauseOnLostFocus = false;
         if (mc.world.getRegistryKey() == World.NETHER) {
             go(State.WAIT_NETHER, "Start w netherze");
         } else {
@@ -117,8 +131,6 @@ public final class BotController {
         }
     }
 
-    // ================= glowny tick =================
-
     public void tick(MinecraftClient mc) {
         if (state == State.IDLE) {
             return;
@@ -126,9 +138,15 @@ public final class BotController {
         ClientPlayerEntity p = mc.player;
         ClientWorld w = mc.world;
         if (p == null || w == null || mc.interactionManager == null) {
-            releaseKeys(); // np. ladowanie swiata po zmianie wymiaru
+            releaseKeys();
             return;
         }
+
+        mc.options.pauseOnLostFocus = false;
+        if (mc.currentScreen instanceof GameMenuScreen && !mc.isWindowFocused()) {
+            mc.setScreen(null);
+        }
+
         if (p.getHealth() < 6.0f) {
             stop("niskie HP");
             return;
@@ -136,7 +154,7 @@ public final class BotController {
         timer++;
 
         switch (state) {
-            case TO_PORTAL -> tickToPortal(mc, p, w);
+            case TO_PORTAL -> tickToPortal(p, w);
             case WAIT_NETHER -> tickWaitNether(p, w);
             case LEAVE_PORTAL -> tickLeavePortal(p);
             case MINE -> tickMine(mc, p, w);
@@ -145,31 +163,36 @@ public final class BotController {
             case HOME_GUI -> tickHomeGui(mc, p);
             case HOME_WAIT -> tickHomeWait(mc, p, w);
             case TO_CHEST -> tickToChest(p, w);
-            case OPEN_CHEST -> tickOpenChest(mc, p, w);
+            case OPEN_CHEST -> tickOpenChest(mc, p);
             case DEPOSIT -> tickDeposit(mc, p);
             default -> {
             }
         }
     }
 
-    // ================= stany =================
-
-    private void tickToPortal(MinecraftClient mc, ClientPlayerEntity p, ClientWorld w) {
+    private void tickToPortal(ClientPlayerEntity p, ClientWorld w) {
         if (w.getRegistryKey() == World.NETHER) {
             go(State.WAIT_NETHER, "W netherze, czekam na chunki");
             return;
         }
         if (portalTarget == null || !w.getBlockState(portalTarget).isOf(Blocks.NETHER_PORTAL)) {
-            portalTarget = findNearest(w, p.getPos(), 48, 16, s -> s.isOf(Blocks.NETHER_PORTAL));
-            if (portalTarget == null) {
-                stop("nie widze portalu w poblizu (48 blokow)");
+            releaseKeys();
+            if (timer % 40 != 1) {
                 return;
             }
+            portalTarget = findNearest(w, p.getPos(), 48, 16, s -> s.isOf(Blocks.NETHER_PORTAL));
+            if (portalTarget == null) {
+                status = "Nie widze portalu w poblizu - szukam dalej...";
+                return;
+            }
+            resetProgress();
         }
         status = "Ide do portalu";
         walkTo(p, Vec3d.ofBottomCenter(portalTarget), 0.3);
-        if (timer > 1800) {
-            stop("portal nie przeniosl do nethera (30 s)");
+        if (gaveUp || timer > 2400) {
+            gaveUp = false;
+            portalTarget = null;
+            timer = 0;
         }
     }
 
@@ -178,8 +201,8 @@ public final class BotController {
         if (timer < 40) {
             return;
         }
-        // zapamietaj obsydian przylegajacy do blokow portalu (rama), zanim portal zniknie
         mineQueue.clear();
+        attempts.clear();
         BlockPos nearestPortal = findNearest(w, p.getPos(), 8, 4, s -> s.isOf(Blocks.NETHER_PORTAL));
         if (nearestPortal == null) {
             if (timer > 140) {
@@ -188,10 +211,20 @@ public final class BotController {
             }
             return;
         }
+
+        List<BlockPos> portals = new ArrayList<>();
         for (BlockPos pos : BlockPos.iterate(nearestPortal.add(-8, -6, -8), nearestPortal.add(8, 6, 8))) {
-            if (!w.getBlockState(pos).isOf(Blocks.NETHER_PORTAL)) {
-                continue;
+            if (w.getBlockState(pos).isOf(Blocks.NETHER_PORTAL)) {
+                portals.add(pos.toImmutable());
             }
+        }
+        double sx = 0;
+        double sz = 0;
+        int minY = Integer.MAX_VALUE;
+        for (BlockPos pos : portals) {
+            sx += pos.getX();
+            sz += pos.getZ();
+            minY = Math.min(minY, pos.getY());
             for (Direction d : Direction.values()) {
                 BlockPos n = pos.offset(d);
                 if (w.getBlockState(n).isOf(Blocks.OBSIDIAN)) {
@@ -199,13 +232,14 @@ public final class BotController {
                 }
             }
         }
-        // gdzie odejsc z portalu (prostopadle do plaszczyzny portalu), zeby nie teleportowalo z powrotem
-        stepOutTarget = null;
+
+        double cx = sx / portals.size() + 0.5;
+        double cz = sz / portals.size() + 0.5;
         Direction.Axis axis = w.getBlockState(nearestPortal).get(NetherPortalBlock.AXIS);
         Direction normal = axis == Direction.Axis.X ? Direction.SOUTH : Direction.EAST;
+        stepOutTarget = null;
         for (int off : new int[]{2, -2, 3, -3}) {
-            BlockPos c = nearestPortal.offset(normal, off);
-            BlockPos feet = new BlockPos(c.getX(), p.getBlockY(), c.getZ());
+            BlockPos feet = BlockPos.ofFloored(cx + normal.getOffsetX() * off, minY, cz + normal.getOffsetZ() * off);
             if (isFree(w, feet) && isFree(w, feet.up()) && !isFree(w, feet.down())) {
                 stepOutTarget = Vec3d.ofBottomCenter(feet);
                 break;
@@ -216,11 +250,18 @@ public final class BotController {
             return;
         }
         chat("Wykryto " + mineQueue.size() + " blokow ramy portalu.");
+        resetProgress();
         go(State.LEAVE_PORTAL, "Schodze z portalu");
     }
 
     private void tickLeavePortal(ClientPlayerEntity p) {
-        if (stepOutTarget == null || walkTo(p, stepOutTarget, 0.5) || timer > 200) {
+        if (stepOutTarget == null) {
+            go(State.MINE, "Kopie rame portalu");
+            return;
+        }
+        boolean arrived = walkTo(p, stepOutTarget, 0.4);
+        if (arrived || gaveUp || timer > 200) {
+            gaveUp = false;
             releaseKeys();
             go(State.MINE, "Kopie rame portalu");
         }
@@ -238,26 +279,32 @@ public final class BotController {
         BlockPos target = null;
         double best = Double.MAX_VALUE;
         for (BlockPos pos : mineQueue) {
-            double d = Vec3d.ofCenter(pos).squaredDistanceTo(eye);
-            if (d < best) {
-                best = d;
+            double score = Vec3d.ofCenter(pos).squaredDistanceTo(eye) + attempts.getOrDefault(pos, 0) * 100.0;
+            if (score < best) {
+                best = score;
                 target = pos;
             }
         }
-        if (target != currentMine) {
+        if (!target.equals(currentMine)) {
             currentMine = target;
             mineTimer = 0;
+            resetProgress();
         }
         mineTimer++;
-        if (mineTimer > 3000) {
-            stop("kopanie bloku trwa za dlugo (150 s) - sprawdz kilof");
+        if (mineTimer > 2400) {
+            deferTarget(mc, target);
             return;
         }
         Vec3d c = Vec3d.ofCenter(target);
+        double d = eye.distanceTo(c);
         selectBestPickaxe(p, w.getBlockState(target));
         status = "Kopie obsydian (zostalo " + mineQueue.size() + ")";
-        if (Math.sqrt(best) > 4.2) {
+        if (d > 4.3) {
             walkTo(p, c, 1.0);
+            if (gaveUp) {
+                gaveUp = false;
+                deferTarget(mc, target);
+            }
             return;
         }
         releaseKeys();
@@ -267,13 +314,26 @@ public final class BotController {
         p.swingHand(Hand.MAIN_HAND);
     }
 
+    private void deferTarget(MinecraftClient mc, BlockPos target) {
+        int a = attempts.merge(target, 1, Integer::sum);
+        mineQueue.remove(target);
+        if (a < 3) {
+            mineQueue.add(target);
+        }
+        currentMine = null;
+        mc.interactionManager.cancelBlockBreaking();
+        releaseKeys();
+    }
+
     private void tickCollect(ClientPlayerEntity p, ClientWorld w) {
         if (timer < 15) {
-            return; // poczekaj az itemy opadna
+            return;
         }
         List<ItemEntity> items = w.getEntitiesByClass(ItemEntity.class, p.getBoundingBox().expand(14),
-                e -> e.getStack().isOf(Items.OBSIDIAN));
-        if (items.isEmpty() || timer > 600) {
+                e -> e.getStack().isOf(Items.OBSIDIAN)
+                        && !ignoredItems.contains(e.getId())
+                        && w.getFluidState(e.getBlockPos()).isEmpty());
+        if (items.isEmpty() || timer > 900) {
             releaseKeys();
             go(State.HOME_CMD, "Wpisuje /" + homeCommand);
             return;
@@ -284,12 +344,23 @@ public final class BotController {
                 nearest = e;
             }
         }
+        if (nearest.getId() != currentItemId) {
+            currentItemId = nearest.getId();
+            resetProgress();
+        }
         status = "Zbieram obsydian z ziemi (" + items.size() + ")";
-        walkTo(p, nearest.getPos(), 0.3);
+        walkTo(p, nearest.getPos(), 0.5);
+        if (gaveUp) {
+            gaveUp = false;
+            ignoredItems.add(nearest.getId());
+        }
     }
 
     private void tickHomeCmd(ClientPlayerEntity p) {
         releaseKeys();
+        if (timer < 5) {
+            return;
+        }
         String cmd = homeCommand.startsWith("/") ? homeCommand.substring(1) : homeCommand;
         p.networkHandler.sendChatCommand(cmd);
         go(State.HOME_GUI, "Czekam na menu /" + cmd);
@@ -298,7 +369,7 @@ public final class BotController {
     private void tickHomeGui(MinecraftClient mc, ClientPlayerEntity p) {
         if (mc.currentScreen instanceof HandledScreen<?>) {
             if (timer < 6) {
-                return; // poczekaj az serwer wypelni menu
+                return;
             }
             ScreenHandler h = p.currentScreenHandler;
             for (int i = 0; i < h.slots.size(); i++) {
@@ -317,7 +388,7 @@ public final class BotController {
             }
             return;
         }
-        if (timer > 60) { // brak menu: komenda mogla teleportowac od razu
+        if (timer > 60) {
             beginHomeWait(mc, p);
         }
     }
@@ -335,20 +406,24 @@ public final class BotController {
         }
         boolean teleported = w != homeStartWorld || p.getPos().distanceTo(homeStartPos) > 6.0;
         if (teleported) {
-            if (timer < 100 && w == homeStartWorld) {
-                // pozycja skoczyla szybciej niz 5 s - normalnie
-            }
+            homeFails = 0;
             go(State.TO_CHEST, "Teleport udany, ide do skrzynki");
             return;
         }
         if (timer > 20 * 20) {
-            stop("/home nie przeteleportowalo (20 s)");
+            homeFails++;
+            if (homeFails >= 5) {
+                stop("/home nie dziala (5 prob pod rzad)");
+                return;
+            }
+            chat("/home nie przeteleportowalo - ponawiam (proba " + (homeFails + 1) + "/5).");
+            go(State.HOME_CMD, "Ponawiam /home");
         }
     }
 
     private void tickToChest(ClientPlayerEntity p, ClientWorld w) {
         if (timer < 20) {
-            return; // chunki po teleporcie
+            return;
         }
         if (chestTarget == null) {
             chestTarget = resolveChest(w, p);
@@ -356,6 +431,7 @@ public final class BotController {
                 stop("nie znalazlem skrzynki (ustaw ja w GUI)");
                 return;
             }
+            resetProgress();
         }
         Vec3d c = Vec3d.ofCenter(chestTarget);
         if (p.getEyePos().distanceTo(c) <= 3.8) {
@@ -364,194 +440,4 @@ public final class BotController {
             return;
         }
         walkTo(p, c, 1.8);
-        if (timer > 1200) {
-            stop("nie moge dojsc do skrzynki");
-        }
-    }
-
-    private void tickOpenChest(MinecraftClient mc, ClientPlayerEntity p, ClientWorld w) {
-        if (mc.currentScreen instanceof GenericContainerScreen) {
-            lastDepositSlot = -1;
-            sameSlotClicks = 0;
-            clickCooldown = 0;
-            go(State.DEPOSIT, "Odkladam obsydian");
-            return;
-        }
-        Vec3d c = Vec3d.ofCenter(chestTarget);
-        lookAt(p, c, 60f);
-        if (timer % 20 == 5) {
-            Direction face = Direction.getFacing(p.getEyePos().x - c.x, p.getEyePos().y - c.y, p.getEyePos().z - c.z);
-            mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(c, face, chestTarget, false));
-            p.swingHand(Hand.MAIN_HAND);
-        }
-        if (timer > 200) {
-            stop("skrzynka sie nie otwiera");
-        }
-    }
-
-    private void tickDeposit(MinecraftClient mc, ClientPlayerEntity p) {
-        if (!(mc.currentScreen instanceof GenericContainerScreen screen)) {
-            stop("skrzynka zamknieta w trakcie odkladania");
-            return;
-        }
-        if (clickCooldown-- > 0) {
-            return;
-        }
-        GenericContainerScreenHandler h = screen.getScreenHandler();
-        int containerSize = h.getRows() * 9;
-        for (int i = containerSize; i < h.slots.size(); i++) {
-            ItemStack st = h.slots.get(i).getStack();
-            if (st.isOf(Items.OBSIDIAN)) {
-                if (i == lastDepositSlot) {
-                    sameSlotClicks++;
-                } else {
-                    lastDepositSlot = i;
-                    sameSlotClicks = 1;
-                }
-                if (sameSlotClicks > 4) {
-                    p.closeHandledScreen();
-                    stop("skrzynka pelna");
-                    return;
-                }
-                deposited += st.getCount();
-                mc.interactionManager.clickSlot(h.syncId, i, 0, SlotActionType.QUICK_MOVE, p);
-                clickCooldown = 4;
-                return;
-            }
-        }
-        // nic wiecej do odlozenia
-        p.closeHandledScreen();
-        cycles++;
-        portalTarget = null;
-        chestTarget = null;
-        currentMine = null;
-        chat("Cykl " + cycles + " gotowy. Lacznie odlozono ok. " + deposited + " obsydianu.");
-        go(State.TO_PORTAL, "Kolejny cykl: ide do portalu");
-    }
-
-    // ================= pomocnicze =================
-
-    private void go(State s, String st) {
-        state = s;
-        status = st;
-        timer = 0;
-        stuck = 0;
-        lastPos = null;
-    }
-
-    private void chat(String msg) {
-        ClientPlayerEntity p = MinecraftClient.getInstance().player;
-        if (p != null) {
-            p.sendMessage(Text.literal("[ObsidianBot] " + msg), false);
-        }
-    }
-
-    private void releaseKeys() {
-        GameOptions o = MinecraftClient.getInstance().options;
-        o.forwardKey.setPressed(false);
-        o.jumpKey.setPressed(false);
-        o.attackKey.setPressed(false);
-    }
-
-    private boolean isFree(ClientWorld w, BlockPos pos) {
-        BlockState s = w.getBlockState(pos);
-        return s.getCollisionShape(w, pos).isEmpty() && s.getFluidState().isEmpty();
-    }
-
-    private boolean isContainer(BlockState s) {
-        Block b = s.getBlock();
-        return b instanceof ChestBlock || s.isOf(Blocks.BARREL);
-    }
-
-    private BlockPos resolveChest(ClientWorld w, ClientPlayerEntity p) {
-        if (chestPos != null && isContainer(w.getBlockState(chestPos))) {
-            return chestPos;
-        }
-        return findNearest(w, p.getPos(), 24, 8, this::isContainer);
-    }
-
-    private BlockPos findNearest(ClientWorld w, Vec3d from, int rh, int rv, Predicate<BlockState> f) {
-        BlockPos origin = BlockPos.ofFloored(from);
-        BlockPos best = null;
-        double bd = Double.MAX_VALUE;
-        for (BlockPos pos : BlockPos.iterate(origin.add(-rh, -rv, -rh), origin.add(rh, rv, rh))) {
-            if (!f.test(w.getBlockState(pos))) {
-                continue;
-            }
-            double d = Vec3d.ofCenter(pos).squaredDistanceTo(from);
-            if (d < bd) {
-                bd = d;
-                best = pos.toImmutable();
-            }
-        }
-        return best;
-    }
-
-    private void selectBestPickaxe(ClientPlayerEntity p, BlockState state) {
-        int bestSlot = p.getInventory().selectedSlot;
-        float bestSpeed = -1f;
-        for (int i = 0; i < 9; i++) {
-            ItemStack st = p.getInventory().getStack(i);
-            if (st.isEmpty() || st.getMaxDamage() - st.getDamage() <= 2 && st.getMaxDamage() > 0) {
-                continue;
-            }
-            float sp = st.getMiningSpeedMultiplier(state);
-            if (sp > bestSpeed) {
-                bestSpeed = sp;
-                bestSlot = i;
-            }
-        }
-        p.getInventory().selectedSlot = bestSlot;
-    }
-
-    /** Idzie prosto do celu (poziomo). Zwraca true gdy dotarl. */
-    private boolean walkTo(ClientPlayerEntity p, Vec3d target, double stopDist) {
-        GameOptions o = MinecraftClient.getInstance().options;
-        double dx = target.x - p.getX();
-        double dz = target.z - p.getZ();
-        double dist = Math.sqrt(dx * dx + dz * dz);
-        if (dist <= stopDist) {
-            releaseKeys();
-            return true;
-        }
-        float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f;
-        p.setYaw(approach(p.getYaw(), yaw, 35f));
-        p.setPitch(approach(p.getPitch(), 0f, 20f));
-        boolean aligned = Math.abs(MathHelper.wrapDegrees(yaw - p.getYaw())) < 25f;
-        o.forwardKey.setPressed(aligned);
-        o.jumpKey.setPressed(p.horizontalCollision && p.isOnGround());
-
-        Vec3d pos = p.getPos();
-        if (lastPos != null && pos.squaredDistanceTo(lastPos) < 0.0004) {
-            stuck++;
-        } else {
-            stuck = 0;
-        }
-        lastPos = pos;
-        if (stuck > 120) {
-            stop("utknalem w drodze");
-        }
-        return false;
-    }
-
-    private void lookAt(ClientPlayerEntity p, Vec3d target, float maxStep) {
-        Vec3d eye = p.getEyePos();
-        double dx = target.x - eye.x;
-        double dy = target.y - eye.y;
-        double dz = target.z - eye.z;
-        float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f;
-        float pitch = (float) -(MathHelper.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * 180.0 / Math.PI);
-        p.setYaw(approach(p.getYaw(), yaw, maxStep));
-        p.setPitch(approach(p.getPitch(), pitch, maxStep));
-    }
-
-    private static float approach(float current, float target, float maxStep) {
-        float diff = MathHelper.wrapDegrees(target - current);
-        return current + MathHelper.clamp(diff, -maxStep, maxStep);
-    }
-
-    @SuppressWarnings("unused")
-    private static List<BlockPos> unused() {
-        return new ArrayList<>();
-    }
-}
+        if
