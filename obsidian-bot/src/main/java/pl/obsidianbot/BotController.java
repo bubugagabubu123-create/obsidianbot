@@ -440,4 +440,239 @@ public final class BotController {
             return;
         }
         walkTo(p, c, 1.8);
-        if
+       if (gaveUp || timer > 1200) {
+            gaveUp = false;
+            chestFail("nie moge dojsc do skrzynki");
+        }
+    }
+
+    private void chestFail(String why) {
+        chestTries++;
+        chestTarget = null;
+        if (chestTries >= 3) {
+            stop(why + " (3 proby)");
+        } else {
+            chat(why + " - probuje ponownie.");
+            go(State.TO_CHEST, "Ponawiam droge do skrzynki");
+        }
+    }
+
+    private void tickOpenChest(MinecraftClient mc, ClientPlayerEntity p) {
+        if (mc.currentScreen instanceof GenericContainerScreen) {
+            lastDepositSlot = -1;
+            sameSlotClicks = 0;
+            clickCooldown = 0;
+            go(State.DEPOSIT, "Odkladam obsydian");
+            return;
+        }
+        if (chestTarget == null) {
+            go(State.TO_CHEST, "Szukam skrzynki");
+            return;
+        }
+        Vec3d c = Vec3d.ofCenter(chestTarget);
+        lookAt(p, c, 60f);
+        if (timer % 20 == 5) {
+            Direction face = Direction.getFacing(p.getEyePos().x - c.x, p.getEyePos().y - c.y, p.getEyePos().z - c.z);
+            mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(c, face, chestTarget, false));
+            p.swingHand(Hand.MAIN_HAND);
+        }
+        if (timer > 200) {
+            chestFail("skrzynka sie nie otwiera");
+        }
+    }
+
+    private void tickDeposit(MinecraftClient mc, ClientPlayerEntity p) {
+        if (!(mc.currentScreen instanceof GenericContainerScreen screen)) {
+            chestFail("skrzynka zamknieta w trakcie odkladania");
+            return;
+        }
+        if (clickCooldown-- > 0) {
+            return;
+        }
+        GenericContainerScreenHandler h = screen.getScreenHandler();
+        int containerSize = h.getRows() * 9;
+        for (int i = containerSize; i < h.slots.size(); i++) {
+            ItemStack st = h.slots.get(i).getStack();
+            if (st.isOf(Items.OBSIDIAN)) {
+                if (i == lastDepositSlot) {
+                    sameSlotClicks++;
+                } else {
+                    lastDepositSlot = i;
+                    sameSlotClicks = 1;
+                }
+                if (sameSlotClicks > 4) {
+                    p.closeHandledScreen();
+                    stop("skrzynka pelna");
+                    return;
+                }
+                deposited += st.getCount();
+                mc.interactionManager.clickSlot(h.syncId, i, 0, SlotActionType.QUICK_MOVE, p);
+                clickCooldown = 4;
+                return;
+            }
+        }
+        p.closeHandledScreen();
+        cycles++;
+        portalTarget = null;
+        chestTarget = null;
+        currentMine = null;
+        chestTries = 0;
+        ignoredItems.clear();
+        attempts.clear();
+        chat("Cykl " + cycles + " gotowy. Lacznie odlozono ok. " + deposited + " obsydianu.");
+        go(State.TO_PORTAL, "Kolejny cykl: ide do portalu");
+    }
+
+    private void go(State s, String st) {
+        state = s;
+        status = st;
+        timer = 0;
+        stuck = 0;
+        unstickTicks = 0;
+        lastPos = null;
+        gaveUp = false;
+        resetProgress();
+    }
+
+    private void resetProgress() {
+        bestDist = Double.MAX_VALUE;
+        progressTimer = 0;
+        stuck = 0;
+        unstickTicks = 0;
+    }
+
+    private void chat(String msg) {
+        ClientPlayerEntity p = MinecraftClient.getInstance().player;
+        if (p != null) {
+            p.sendMessage(Text.literal("[ObsidianBot] " + msg), false);
+        }
+    }
+
+    private void releaseKeys() {
+        GameOptions o = MinecraftClient.getInstance().options;
+        o.forwardKey.setPressed(false);
+        o.jumpKey.setPressed(false);
+        o.attackKey.setPressed(false);
+    }
+
+    private boolean isFree(ClientWorld w, BlockPos pos) {
+        BlockState s = w.getBlockState(pos);
+        return s.getCollisionShape(w, pos).isEmpty() && s.getFluidState().isEmpty();
+    }
+
+    private boolean isContainer(BlockState s) {
+        Block b = s.getBlock();
+        return b instanceof ChestBlock || s.isOf(Blocks.BARREL);
+    }
+
+    private BlockPos resolveChest(ClientWorld w, ClientPlayerEntity p) {
+        if (chestPos != null && isContainer(w.getBlockState(chestPos))) {
+            return chestPos;
+        }
+        return findNearest(w, p.getPos(), 24, 8, this::isContainer);
+    }
+
+    private BlockPos findNearest(ClientWorld w, Vec3d from, int rh, int rv, Predicate<BlockState> f) {
+        BlockPos origin = BlockPos.ofFloored(from);
+        BlockPos best = null;
+        double bd = Double.MAX_VALUE;
+        for (BlockPos pos : BlockPos.iterate(origin.add(-rh, -rv, -rh), origin.add(rh, rv, rh))) {
+            if (!f.test(w.getBlockState(pos))) {
+                continue;
+            }
+            double d = Vec3d.ofCenter(pos).squaredDistanceTo(from);
+            if (d < bd) {
+                bd = d;
+                best = pos.toImmutable();
+            }
+        }
+        return best;
+    }
+
+    private void selectBestPickaxe(ClientPlayerEntity p, BlockState state) {
+        int bestSlot = p.getInventory().selectedSlot;
+        float bestSpeed = -1f;
+        for (int i = 0; i < 9; i++) {
+            ItemStack st = p.getInventory().getStack(i);
+            if (st.isEmpty() || st.getMaxDamage() - st.getDamage() <= 2 && st.getMaxDamage() > 0) {
+                continue;
+            }
+            float sp = st.getMiningSpeedMultiplier(state);
+            if (sp > bestSpeed) {
+                bestSpeed = sp;
+                bestSlot = i;
+            }
+        }
+        p.getInventory().selectedSlot = bestSlot;
+    }
+
+    private boolean walkTo(ClientPlayerEntity p, Vec3d target, double stopDist) {
+        GameOptions o = MinecraftClient.getInstance().options;
+        double dx = target.x - p.getX();
+        double dz = target.z - p.getZ();
+        double dist = Math.sqrt(dx * dx + dz * dz);
+        if (dist <= stopDist) {
+            releaseKeys();
+            return true;
+        }
+
+        if (dist < bestDist - 0.25) {
+            bestDist = dist;
+            progressTimer = 0;
+        } else {
+            progressTimer++;
+        }
+        if (progressTimer > 300) {
+            progressTimer = 0;
+            bestDist = Double.MAX_VALUE;
+            gaveUp = true;
+            releaseKeys();
+            return false;
+        }
+
+        if (unstickTicks > 0) {
+            unstickTicks--;
+            p.setYaw(p.getYaw() + unstickDir * 10f);
+            o.forwardKey.setPressed(true);
+            o.jumpKey.setPressed(p.isOnGround());
+            return false;
+        }
+
+        float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f;
+        p.setYaw(approach(p.getYaw(), yaw, 35f));
+        p.setPitch(approach(p.getPitch(), 0f, 20f));
+        boolean aligned = Math.abs(MathHelper.wrapDegrees(yaw - p.getYaw())) < 25f;
+        o.forwardKey.setPressed(aligned);
+        o.jumpKey.setPressed(p.horizontalCollision && p.isOnGround());
+
+        Vec3d pos = p.getPos();
+        if (lastPos != null && pos.squaredDistanceTo(lastPos) < 0.0004) {
+            stuck++;
+        } else {
+            stuck = 0;
+        }
+        lastPos = pos;
+        if (stuck >= 30) {
+            stuck = 0;
+            unstickTicks = 15;
+            unstickDir = rnd.nextBoolean() ? 1 : -1;
+        }
+        return false;
+    }
+
+    private void lookAt(ClientPlayerEntity p, Vec3d target, float maxStep) {
+        Vec3d eye = p.getEyePos();
+        double dx = target.x - eye.x;
+        double dy = target.y - eye.y;
+        double dz = target.z - eye.z;
+        float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f;
+        float pitch = (float) -(MathHelper.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * 180.0 / Math.PI);
+        p.setYaw(approach(p.getYaw(), yaw, maxStep));
+        p.setPitch(approach(p.getPitch(), pitch, maxStep));
+    }
+
+    private static float approach(float current, float target, float maxStep) {
+        float diff = MathHelper.wrapDegrees(target - current);
+        return current + MathHelper.clamp(diff, -maxStep, maxStep);
+    }
+}
